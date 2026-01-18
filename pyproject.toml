@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "video2audio-sub"
+version = "0.1.0"
+description = "YouTube Audio-Subtitle Extractor for ASR Dataset Creation"
+readme = "README.md"
+requires-python = ">=3.9"
+license = {text = "MIT"}
+authors = [
+    {name = "Your Name", email = "your.email@example.com"}
+]
+keywords = ["youtube", "asr", "dataset", "audio", "subtitle"]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+]
+
+dependencies = [
+    "yt-dlp>=2023.10.0",
+    "pysrt>=1.1.2",
+    "webvtt-py>=0.4.6",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+]
+
+[project.scripts]
+video2audio-sub = "video2audio_sub.main:main"
+
+[project.urls]
+Homepage = "https://github.com/yourusername/video2audio-sub"
+Repository = "https://github.com/yourusername/video2audio-sub"
+
+[tool.setuptools.packages.find]
+where = ["src"]
