@@ -22,8 +22,9 @@ A desktop GUI application that extracts fixed-length audio segments and aligned 
 **Linux (Ubuntu/Debian):**
 ```bash
 sudo apt-get update
-sudo apt-get install ffmpeg
+sudo apt-get install ffmpeg python3-tk
 ```
+Note: `python3-tk` is required for the GUI interface.
 
 **Windows:**
 Download from [FFmpeg official website](https://ffmpeg.org/download.html) and add to PATH.
@@ -35,20 +36,54 @@ brew install ffmpeg
 
 ## Installation
 
+### Quick Setup (Recommended)
+
 1. Clone or download this repository:
 ```bash
 git clone <repository-url>
 cd video2audio-sub
 ```
 
-2. Install dependencies:
+2. Run the automated setup script:
 ```bash
+chmod +x setup_local.sh
+./setup_local.sh
+```
+
+This will:
+- Check Python and FFmpeg
+- Create a virtual environment
+- Install all dependencies
+
+3. Run the application:
+```bash
+./run_local.sh
+```
+
+### Manual Installation
+
+1. Install FFmpeg:
+```bash
+sudo apt update
+sudo apt install ffmpeg  # Ubuntu/Debian
+```
+
+2. Create virtual environment (recommended):
+```bash
+python3 -m venv venv
+source venv/bin/activate
+```
+
+3. Install dependencies:
+```bash
+pip install --upgrade pip
 pip install -e .
 ```
 
 Or install dependencies directly:
 ```bash
-pip install yt-dlp pysrt webvtt-py
+pip install -r requirements.txt
+pip install -e .
 ```
 
 ## Usage
