@@ -2,12 +2,11 @@
 
 import os
 from pathlib import Path
-from typing import List, Tuple, Dict, Any
+from typing import List, Dict, Any
 
 from ..processor.subtitle_validator import (
     SubtitleEntry,
     parse_subtitle,
-    convert_to_entries_list
 )
 from ..processor.audio_processor import extract_segment, get_audio_duration
 from ..utils.file_utils import save_text_segment
@@ -22,12 +21,7 @@ def align_segments(subtitle_data: List[SubtitleEntry], segment_length: float) ->
         segment_length: Length of each segment in seconds
         
     Returns:
-        List of dictionaries with segment information:
-            - segment_index: Index of segment (0, 1, 2, ...)
-            - start_time: Start time of segment in seconds
-            - end_time: End time of segment in seconds
-            - text: Combined text from all subtitles in this segment
-            - subtitle_entries: List of SubtitleEntry objects in this segment
+        List of dictionaries with segment information
     """
     if not subtitle_data:
         return []
@@ -52,20 +46,23 @@ def align_segments(subtitle_data: List[SubtitleEntry], segment_length: float) ->
             # Subtitle overlaps if: entry.start < segment_end AND entry.end > current_start
             if entry.start < segment_end and entry.end > current_start:
                 segment_subtitles.append(entry)
-                segment_text_parts.append(entry.text.strip())
+                if entry.text.strip():  # Only add non-empty text
+                    segment_text_parts.append(entry.text.strip())
         
-        # Combine text (remove empty parts)
-        combined_text = ' '.join([text for text in segment_text_parts if text])
+        # Combine text (remove empty parts and duplicates)
+        combined_text = ' '.join(segment_text_parts)
         
-        segments.append({
-            'segment_index': segment_index,
-            'start_time': current_start,
-            'end_time': min(segment_end, total_duration),
-            'text': combined_text,
-            'subtitle_entries': segment_subtitles,
-        })
+        # Only add segment if it has text
+        if combined_text.strip():
+            segments.append({
+                'segment_index': segment_index,
+                'start_time': current_start,
+                'end_time': min(segment_end, total_duration),
+                'text': combined_text,
+                'subtitle_entries': segment_subtitles,
+            })
+            segment_index += 1
         
-        segment_index += 1
         current_start = segment_end
     
     return segments
@@ -96,14 +93,17 @@ def create_segments(
     
     segments_metadata = []
     
+    print(f"Creating {len(aligned_data)} segments...")
+    
     for segment in aligned_data:
         segment_index = segment['segment_index']
         start_time = segment['start_time']
         duration = segment['end_time'] - start_time
         text = segment['text']
         
-        # Skip empty segments
-        if not text.strip():
+        # Validate segment has text (already filtered in align_segments, but double-check)
+        if not text or len(text.strip()) < 3:
+            print(f"  Skipping segment {segment_index}: text too short ({len(text)} chars)")
             continue
         
         # Generate filenames
@@ -115,6 +115,7 @@ def create_segments(
         
         try:
             # Extract audio segment
+            print(f"  Creating segment {segment_index}: {start_time:.1f}s - {segment['end_time']:.1f}s ({len(text)} chars)")
             extract_segment(audio_path, start_time, duration, audio_path_segment)
             
             # Save text segment
@@ -129,13 +130,15 @@ def create_segments(
                 'duration': duration,
                 'start_time': start_time,
                 'end_time': segment['end_time'],
+                'text_length': len(text),
             })
             
         except Exception as e:
             # Log error but continue processing other segments
-            print(f"Warning: Failed to create segment {segment_index}: {str(e)}")
+            print(f"  Warning: Failed to create segment {segment_index}: {str(e)}")
             continue
     
+    print(f"Successfully created {len(segments_metadata)} segments")
     return segments_metadata
 
 
@@ -158,14 +161,34 @@ def segment_audio_subtitle(
     Returns:
         List of dictionaries with segment metadata for CSV generation
     """
+    # These prints will show in console but not GUI
+    print(f"\n=== SEGMENTATION DEBUG ===")
+    print(f"  Audio: {audio_path}")
+    print(f"  Audio exists: {os.path.exists(audio_path)}")
+    print(f"  Subtitle: {subtitle_path}")
+    print(f"  Subtitle exists: {os.path.exists(subtitle_path)}")
+    print(f"  Segment length: {segment_length}s")
+    
+    # Verify files exist
+    if not os.path.exists(audio_path):
+        raise FileNotFoundError(f"Audio file not found: {audio_path}")
+    
+    if not os.path.exists(subtitle_path):
+        raise FileNotFoundError(f"Subtitle file not found: {subtitle_path}")
+    
     # Parse subtitle file
     subtitle_data = parse_subtitle(subtitle_path)
+    print(f"  Parsed {len(subtitle_data)} subtitle entries")
     
     if not subtitle_data:
         raise ValueError(f"No subtitle entries found in {subtitle_path}")
     
+    # Show subtitle range
+    print(f"  Subtitle range: {subtitle_data[0].start:.1f}s - {subtitle_data[-1].end:.1f}s")
+    
     # Align subtitles to fixed-length segments
     aligned_segments = align_segments(subtitle_data, segment_length)
+    print(f"  Aligned into {len(aligned_segments)} segments")
     
     if not aligned_segments:
         raise ValueError("No segments generated from subtitle data")
@@ -198,8 +221,5 @@ def is_segment_valid(text: str, audio_path: str, min_text_length: int = 3) -> bo
     file_size = os.path.getsize(audio_path)
     if file_size < 1000:  # Less than 1KB is suspicious
         return False
-    
-    # Optionally check duration matches expected length
-    # This could be added later if needed
     
     return True

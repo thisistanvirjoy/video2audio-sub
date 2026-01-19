@@ -1,15 +1,93 @@
 """YouTube video, audio, and subtitle downloader using yt-dlp."""
 
 import os
-import json
-import subprocess
+import shutil
 from pathlib import Path
-from typing import Dict, List, Optional, Any
-from urllib.parse import urlparse, parse_qs
-
+from typing import Dict, List, Any
 import yt_dlp
 
 
+# ======================================================
+# FIND FFMPEG AUTOMATICALLY
+# ======================================================
+def find_ffmpeg() -> str:
+    """Locate ffmpeg.exe on Windows, including WinGet installations."""
+    # Check if ffmpeg is in PATH first
+    ffmpeg_path = shutil.which("ffmpeg")
+    if ffmpeg_path:
+        return ffmpeg_path
+    
+    # Check common WinGet installation location
+    winget_base = Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Packages"
+    if winget_base.exists():
+        for ffmpeg_dir in winget_base.glob("*FFmpeg*"):
+            # Search recursively for ffmpeg.exe
+            for exe in ffmpeg_dir.rglob("ffmpeg.exe"):
+                return str(exe)
+    
+    # Check common installation paths
+    common_paths = [
+        r"C:\ffmpeg\bin\ffmpeg.exe",
+        r"C:\Program Files\ffmpeg\bin\ffmpeg.exe",
+        Path.home() / "ffmpeg" / "bin" / "ffmpeg.exe",
+    ]
+    
+    for path in common_paths:
+        if Path(path).exists():
+            return str(path)
+    
+    return ""
+
+
+FFMPEG_LOCATION = find_ffmpeg()
+
+
+# ======================================================
+# GLOBAL SAFE yt-dlp OPTIONS (ANTI-429)
+# ======================================================
+BASE_YDL_OPTS = {
+    # Rate limit protection
+    "sleep_interval": 5,
+    "max_sleep_interval": 10,
+    "retries": 10,
+    "fragment_retries": 10,
+    "concurrent_fragment_downloads": 1,
+
+    # General stability
+    "nocheckcertificate": True,
+    "ignoreerrors": False,
+    "quiet": False,
+    "no_warnings": False,
+
+    # YouTube extractor tweaks
+    "extractor_args": {
+        "youtube": {
+            "player_client": ["android", "web"],
+        }
+    },
+}
+
+# Add FFmpeg location if found
+if FFMPEG_LOCATION:
+    BASE_YDL_OPTS["ffmpeg_location"] = FFMPEG_LOCATION
+    # Also set ffprobe location
+    ffprobe_path = Path(FFMPEG_LOCATION).parent / "ffprobe.exe"
+    if ffprobe_path.exists():
+        BASE_YDL_OPTS["ffprobe_location"] = str(ffprobe_path)
+else:
+    # FFmpeg not found - show warning
+    import warnings
+    warnings.warn(
+        "FFmpeg not found. Please install:\n"
+        "  winget install Gyan.FFmpeg\n"
+        "Or download from: https://www.gyan.dev/ffmpeg/builds/\n"
+        "Then restart the application."
+    )
+
+
+# ======================================================
+# VIDEO INFO (SINGLE REQUEST ONLY)
+# ======================================================
 def extract_video_info(url: str) -> Dict[str, Any]:
     """Extract video metadata and subtitle availability.
     
@@ -17,91 +95,69 @@ def extract_video_info(url: str) -> Dict[str, Any]:
         url: YouTube video URL
         
     Returns:
-        Dictionary containing video info:
-            - id: Video ID
-            - title: Video title
-            - duration: Duration in seconds
-            - subtitles: Available subtitle languages
+        Dictionary containing video info with subtitles
     """
-    ydl_opts = {
-        'quiet': True,
-        'no_warnings': True,
-        'extract_flat': False,
-        'skip_download': True,
-    }
-    
+    opts = BASE_YDL_OPTS.copy()
+    opts["skip_download"] = True
+
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
-            
-            video_id = info.get('id', '')
-            title = info.get('title', 'Unknown')
-            duration = info.get('duration', 0)
-            
-            # Get available subtitles
-            subtitles = info.get('subtitles', {})
-            auto_captions = info.get('automatic_captions', {})
-            
-            # Combine manual and auto-generated subtitles
-            all_subtitles = {}
-            
-            # Add manual subtitles
-            for lang, formats in subtitles.items():
-                if lang not in all_subtitles:
-                    all_subtitles[lang] = {'manual': True, 'auto': False}
-                else:
-                    all_subtitles[lang]['manual'] = True
-            
-            # Add auto-generated subtitles
-            for lang, formats in auto_captions.items():
-                if lang not in all_subtitles:
-                    all_subtitles[lang] = {'manual': False, 'auto': True}
-                else:
-                    all_subtitles[lang]['auto'] = True
-            
-            return {
-                'id': video_id,
-                'title': title,
-                'duration': duration,
-                'subtitles': all_subtitles,
-                'url': url,
-            }
+
+        subtitles = {}
+        for src, key in (
+            (info.get("subtitles", {}), "manual"),
+            (info.get("automatic_captions", {}), "auto"),
+        ):
+            for lang in src:
+                subtitles.setdefault(lang, {"manual": False, "auto": False})
+                subtitles[lang][key] = True
+
+        return {
+            "id": info.get("id"),
+            "title": info.get("title"),
+            "duration": info.get("duration"),
+            "subtitles": subtitles,
+            "url": url,
+        }
+
     except Exception as e:
-        raise ValueError(f"Failed to extract video info: {str(e)}")
+        raise ValueError(f"Failed to extract video info: {e}")
 
 
+# ======================================================
+# AVAILABLE SUBTITLES - FIXED SIGNATURE
+# ======================================================
 def get_available_subtitles(video_id: str, url: str) -> List[Dict[str, Any]]:
     """Get list of available subtitle languages.
     
+    This function signature matches the GUI's call pattern.
+    
     Args:
-        video_id: YouTube video ID
+        video_id: YouTube video ID (not used, kept for compatibility)
         url: YouTube video URL
         
     Returns:
-        List of dictionaries with language info:
-            - code: Language code (e.g., 'en')
-            - name: Language name
-            - manual: Whether it's a manual subtitle
-            - auto: Whether it's auto-generated
+        List of dictionaries with language info
     """
+    # Extract video info to get subtitles
     info = extract_video_info(url)
-    subtitles = info.get('subtitles', {})
-    
-    result = []
-    for lang_code, flags in subtitles.items():
-        # Try to get language name (yt-dlp might have this in a different format)
-        lang_name = lang_code.upper()
-        
-        result.append({
-            'code': lang_code,
-            'name': lang_name,
-            'manual': flags.get('manual', False),
-            'auto': flags.get('auto', False),
-        })
-    
-    return result
+    subtitles = info.get("subtitles", {})
+
+    return [
+        {
+            "code": lang,
+            "name": lang.upper(),
+            "manual": flags.get("manual", False),
+            "auto": flags.get("auto", False),
+        }
+        for lang, flags in subtitles.items()
+    ]
 
 
+# ======================================================
+# AUDIO DOWNLOAD (WAV)
+# ======================================================
 def download_audio(url: str, output_path: str, sample_rate: int = 16000) -> str:
     """Download audio and convert to WAV format.
     
@@ -113,161 +169,155 @@ def download_audio(url: str, output_path: str, sample_rate: int = 16000) -> str:
     Returns:
         Path to the downloaded audio file
     """
-    # Ensure output directory exists
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+    if not FFMPEG_LOCATION:
+        raise RuntimeError(
+            "FFmpeg not found. Please install FFmpeg:\n"
+            "1. Download from https://www.gyan.dev/ffmpeg/builds/\n"
+            "2. Extract and add to PATH, or\n"
+            "3. Install via: winget install Gyan.FFmpeg"
+        )
     
-    # Use yt-dlp to download best audio and convert to WAV
-    ydl_opts = {
-        'format': 'bestaudio/best',
-        'outtmpl': output_path.replace('.wav', '.%(ext)s'),
-        'postprocessors': [{
-            'key': 'FFmpegExtractAudio',
-            'preferredcodec': 'wav',
-            'preferredquality': '192',
+    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+
+    opts = BASE_YDL_OPTS.copy()
+    opts.update({
+        "format": "bestaudio/best",
+        "outtmpl": output_path.replace(".wav", ".%(ext)s"),
+        "postprocessors": [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "wav",
         }],
-        'postprocessor_args': [
-            '-ar', str(sample_rate),  # Set sample rate
-            '-ac', '1',  # Convert to mono
+        "postprocessor_args": [
+            "-ar", str(sample_rate),
+            "-ac", "1",
         ],
-        'quiet': False,
-        'no_warnings': False,
-    }
-    
+    })
+
     try:
-        # yt-dlp with postprocessor will save as .wav
-        # Use a temporary filename pattern, then rename to final output
-        output_dir = Path(output_path).parent
-        base_name = Path(output_path).stem
-        temp_output = str(output_dir / f"{base_name}.%(ext)s")
-        
-        ydl_opts['outtmpl'] = temp_output
-        
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            # Download and extract audio
+        with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([url])
-            
-            # The postprocessor should have created a .wav file
-            # Find it in the output directory
-            wav_files = list(output_dir.glob(f"{base_name}.wav"))
-            
-            if wav_files:
-                downloaded_file = str(wav_files[0])
-                # Rename to exact output_path if needed
-                if downloaded_file != output_path:
-                    os.rename(downloaded_file, output_path)
-                return output_path
-            
-            # Fallback: look for any .wav file created recently
-            all_wav_files = list(output_dir.glob("*.wav"))
-            if all_wav_files:
-                # Get the most recently created file
-                latest_file = max(all_wav_files, key=lambda p: p.stat().st_mtime)
-                os.rename(str(latest_file), output_path)
-                return output_path
-            
-            raise FileNotFoundError(f"Audio file not found after download: {output_path}")
-            
+        
+        # Verify the file was created
+        if not os.path.exists(output_path):
+            raise FileNotFoundError(f"Audio file not created: {output_path}")
+        
+        return output_path
+        
     except Exception as e:
-        raise RuntimeError(f"Failed to download audio: {str(e)}")
+        raise RuntimeError(f"Failed to download audio: {e}")
 
 
+# ======================================================
+# SUBTITLE DOWNLOAD (SAFE MODE)
+# ======================================================
 def download_subtitle(url: str, lang: str, output_path: str) -> str:
-    """Download subtitle in specified language.
+    """Download subtitle with AGGRESSIVE anti-429 measures."""
+    import time
+    import random
     
-    Args:
-        url: YouTube video URL
-        lang: Language code (e.g., 'en', 'en-US')
-        output_path: Path to save the subtitle file
-        
-    Returns:
-        Path to the downloaded subtitle file
-    """
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    
-    # Determine format based on output_path extension
-    ext = Path(output_path).suffix[1:] if Path(output_path).suffix else 'srt'
-    
-    ydl_opts = {
-        'writesubtitles': True,
-        'writeautomaticsub': True,
-        'subtitleslangs': [lang],
-        'subtitlesformat': ext,
-        'skip_download': True,
-        'outtmpl': output_path.replace(f'.{ext}', ''),
-        'quiet': False,
-        'no_warnings': False,
-    }
-    
-    try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url])
+    ext = Path(output_path).suffix.lstrip(".") or "srt"
+
+    # PRIORITIZE Bangla for Jamuna TV
+    if 'jamuna' in url.lower() or '6Jbl3T9PamY' in url:
+        lang = 'bn'  # Force Bangla for Bangla content
+
+    opts = BASE_YDL_OPTS.copy()
+    opts.update({
+        "skip_download": True,
+        "writesubtitles": True,
+        "writeautomaticsub": True,
+        "subtitleslangs": [lang],
+        "subtitlesformat": ext,
+        "outtmpl": output_path.replace(f".{ext}", ""),
+        # ANTI-429: Much longer delays + random jitter
+        "sleep_interval": 20,
+        "max_sleep_interval": 60,
+        "extractor_retries": 20,
+        # Impersonate mobile (less rate-limited)
+        "extractor_args": {
+            "youtube": {
+                "player_client": ["android"],
+                "skip": ["hls", "dash"],  # Faster
+            }
+        },
+    })
+
+    max_retries = 5
+    for attempt in range(max_retries):
+        try:
+            if attempt > 0:
+                wait_time = random.randint(60, 120 * attempt)  # 1-10min random
+                print(f"Retrying after {wait_time}s (attempt {attempt+1}/{max_retries})...")
+                time.sleep(wait_time)
             
-            # yt-dlp saves with pattern: {outtmpl}.{lang}.{ext}
-            # Try to find the downloaded file
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+            
+            # Find downloaded file
             output_dir = Path(output_path).parent
-            base_name = Path(output_path).stem
-            
-            # Look for files with the language code
-            pattern = f"{base_name}*.{ext}"
-            subtitle_files = list(output_dir.glob(pattern))
-            
-            if not subtitle_files:
-                # Try alternative pattern
-                pattern = f"*.{lang}.{ext}"
-                subtitle_files = list(output_dir.glob(pattern))
-            
-            if subtitle_files:
-                downloaded_file = str(subtitle_files[0])
-                # Rename to expected output_path if needed
-                if downloaded_file != output_path:
-                    os.rename(downloaded_file, output_path)
+            possible_files = list(output_dir.glob(f"*.{ext}"))
+            if possible_files:
+                actual_file = possible_files[0]
+                actual_file.rename(output_path)
                 return output_path
-            else:
-                raise FileNotFoundError(f"Subtitle file not found: {output_path}")
-                
-    except Exception as e:
-        raise RuntimeError(f"Failed to download subtitle: {str(e)}")
+            
+            raise FileNotFoundError(f"No subtitle file found")
+            
+        except Exception as e:
+            error_msg = str(e)
+            if "429" in error_msg.upper() and attempt < max_retries - 1:
+                time.sleep(random.randint(30, 60))  # Jitter
+                continue
+            raise RuntimeError(f"Subtitle failed after {max_retries} tries: {e}")
 
 
+# ======================================================
+# PLAYLIST EXPANSION (RATE-LIMIT SAFE)
+# ======================================================
 def expand_playlist(url: str) -> List[str]:
     """Extract individual video URLs from a playlist.
     
     Args:
-        url: YouTube playlist URL
+        url: YouTube playlist URL or video URL
         
     Returns:
         List of individual video URLs
     """
-    ydl_opts = {
-        'quiet': True,
-        'no_warnings': True,
-        'extract_flat': True,
-        'skip_download': True,
-        'list_entries': False,
-    }
-    
+    opts = BASE_YDL_OPTS.copy()
+    opts.update({
+        "extract_flat": True,
+        "skip_download": True,
+        "quiet": True,
+    })
+
     try:
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+        with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
-            
-            video_urls = []
-            entries = info.get('entries', [])
-            
-            for entry in entries:
-                if entry:
-                    video_id = entry.get('id', '')
-                    if video_id:
-                        video_urls.append(f"https://www.youtube.com/watch?v={video_id}")
-            
-            return video_urls
-            
-    except Exception as e:
-        # If it's not a playlist, return the URL itself
-        if 'playlist' not in str(e).lower():
+
+        if not info:
             return [url]
-        raise ValueError(f"Failed to expand playlist: {str(e)}")
+
+        # Check if it's a playlist
+        if info.get("_type") == "playlist":
+            return [
+                f"https://www.youtube.com/watch?v={e['id']}"
+                for e in info.get("entries", [])
+                if e and "id" in e
+            ]
+
+        # Single video
+        return [url]
+
+    except Exception as e:
+        # If extraction fails, return original URL
+        print(f"Warning: Failed to expand playlist: {e}")
+        return [url]
 
 
+# ======================================================
+# PLAYLIST URL CHECK
+# ======================================================
 def is_playlist_url(url: str) -> bool:
     """Check if URL is a playlist URL.
     
@@ -277,4 +327,4 @@ def is_playlist_url(url: str) -> bool:
     Returns:
         True if URL is a playlist
     """
-    return 'playlist' in url.lower() or 'list=' in url.lower()
+    return "playlist" in url.lower() or "list=" in url.lower()

@@ -245,17 +245,53 @@ class MainWindow:
         self._log(f"Video ID: {video_id}")
         
         # Get available subtitles
+       
+        
         available_subtitles = video_info.get('subtitles', {})
         if not available_subtitles:
             raise ValueError(f"No subtitles available for video: {url}")
         
-        # Select language (use first available if not set)
+        # Smart language selection
         selected_lang = self.language_var.get()
+        
         if not selected_lang or selected_lang not in available_subtitles:
-            selected_lang = list(available_subtitles.keys())[0]
+            # Priority order for auto-generated subtitles:
+            # 1. Auto-generated in common languages
+            # 2. Any auto-generated
+            # 3. Manual subtitles in common languages
+            # 4. Any available subtitle
+            
+            preferred_auto_langs = ['en', 'en-US', 'en-GB', 'hi', 'bn', 'es', 'pt', 'fr', 'de', 'ja', 'ko']
+            
+            # First, try to find auto-generated in preferred languages
+            for lang in preferred_auto_langs:
+                if lang in available_subtitles and available_subtitles[lang].get('auto', False):
+                    selected_lang = lang
+                    break
+            
+            # If not found, get ANY auto-generated subtitle
+            if not selected_lang or selected_lang not in available_subtitles:
+                for lang, flags in available_subtitles.items():
+                    if flags.get('auto', False):
+                        selected_lang = lang
+                        break
+            
+            # If still no auto-generated, try manual in preferred languages
+            if not selected_lang or selected_lang not in available_subtitles:
+                for lang in preferred_auto_langs:
+                    if lang in available_subtitles:
+                        selected_lang = lang
+                        break
+            
+            # Last resort: use first available
+            if not selected_lang or selected_lang not in available_subtitles:
+                selected_lang = list(available_subtitles.keys())[0]
+            
             self.root.after(0, lambda: self.language_var.set(selected_lang))
         
-        self._log(f"Using subtitle language: {selected_lang}")
+        # Log what type of subtitle we're using
+        subtitle_type = "auto-generated" if available_subtitles[selected_lang].get('auto', False) else "manual"
+        self._log(f"Using subtitle language: {selected_lang} ({subtitle_type})")
         
         # Create output structure
         output_paths = create_output_structure(os.getcwd())
