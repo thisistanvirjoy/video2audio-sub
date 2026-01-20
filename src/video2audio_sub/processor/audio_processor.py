@@ -116,11 +116,16 @@ def convert_to_wav(input_path: str, output_path: str, sample_rate: int = 16000) 
     ]
     
     try:
+        # For long videos, increase timeout and add progress handling
+        file_size = os.path.getsize(input_path) if os.path.exists(input_path) else 0
+        # Estimate timeout: 1 minute per 100MB, minimum 5 minutes
+        estimated_timeout = max(300, int(file_size / (100 * 1024 * 1024) * 60))
+        
         result = subprocess.run(
             cmd,
             capture_output=True,
             text=True,
-            timeout=300  # 5 minute timeout
+            timeout=estimated_timeout  # Dynamic timeout based on file size
         )
         
         if result.returncode != 0:

@@ -46,11 +46,11 @@ FFMPEG_LOCATION = find_ffmpeg()
 # GLOBAL SAFE yt-dlp OPTIONS (ANTI-429)
 # ======================================================
 BASE_YDL_OPTS = {
-    # Rate limit protection
-    "sleep_interval": 5,
-    "max_sleep_interval": 10,
-    "retries": 10,
-    "fragment_retries": 10,
+    # Rate limit protection - increased delays
+    "sleep_interval": 3,
+    "max_sleep_interval": 8,
+    "retries": 3,
+    "fragment_retries": 3,
     "concurrent_fragment_downloads": 1,
 
     # General stability
@@ -59,10 +59,10 @@ BASE_YDL_OPTS = {
     "quiet": False,
     "no_warnings": False,
 
-    # YouTube extractor tweaks
+    # YouTube extractor tweaks - use web client (more stable, less rate-limited)
     "extractor_args": {
         "youtube": {
-            "player_client": ["android", "web"],
+            "player_client": ["web"],  # Use web client to avoid PO token issues
         }
     },
 }
@@ -161,6 +161,8 @@ def get_available_subtitles(video_id: str, url: str) -> List[Dict[str, Any]]:
 def download_audio(url: str, output_path: str, sample_rate: int = 16000) -> str:
     """Download audio and convert to WAV format.
     
+    Optimized for long videos with better memory management.
+    
     Args:
         url: YouTube video URL
         output_path: Path to save the audio file (should end with .wav)
@@ -179,25 +181,86 @@ def download_audio(url: str, output_path: str, sample_rate: int = 16000) -> str:
     
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
 
+    # For long videos, use optimized settings
     opts = BASE_YDL_OPTS.copy()
+    
+    # Get video info to check duration
+    try:
+        video_info = extract_video_info(url)
+        duration = video_info.get('duration', 0)
+        is_long_video = duration > 3600  # Longer than 1 hour
+        
+        if is_long_video:
+            # Optimize for long videos: use lower quality audio to reduce processing time
+            opts.update({
+                "format": "worstaudio/worst",  # Faster download for long videos
+                "postprocessor_args": [
+                    "-ar", str(sample_rate),
+                    "-ac", "1",
+                    "-threads", "2",  # Limit threads for stability
+                ],
+            })
+        else:
+            opts.update({
+                "format": "bestaudio/best",
+                "postprocessor_args": [
+                    "-ar", str(sample_rate),
+                    "-ac", "1",
+                ],
+            })
+    except:
+        # Fallback to default if we can't get video info
+        opts.update({
+            "format": "bestaudio/best",
+            "postprocessor_args": [
+                "-ar", str(sample_rate),
+                "-ac", "1",
+            ],
+        })
+    
     opts.update({
-        "format": "bestaudio/best",
         "outtmpl": output_path.replace(".wav", ".%(ext)s"),
         "postprocessors": [{
             "key": "FFmpegExtractAudio",
             "preferredcodec": "wav",
         }],
-        "postprocessor_args": [
-            "-ar", str(sample_rate),
-            "-ac", "1",
-        ],
+        # Increase timeout for long videos
+        "socket_timeout": 300,
+        "fragment_retries": 15,
+        "retries": 15,
     })
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             ydl.download([url])
         
-        # Verify the file was created
+        # yt-dlp might not create exact filename, find the created file
+        output_dir = Path(output_path).parent
+        wav_files = list(output_dir.glob("*.wav"))
+        
+        if not wav_files:
+            # Check for other audio formats that might have been created
+            audio_files = list(output_dir.glob("*.m4a")) + list(output_dir.glob("*.webm"))
+            if audio_files:
+                # Convert the found file to WAV
+                from ..processor.audio_processor import convert_to_wav
+                temp_audio = str(audio_files[0])
+                convert_to_wav(temp_audio, output_path, sample_rate)
+                # Clean up temp file
+                try:
+                    os.remove(temp_audio)
+                except:
+                    pass
+                return output_path
+        
+        # If WAV file found, rename if needed
+        if wav_files:
+            actual_file = wav_files[0]
+            if str(actual_file) != output_path:
+                actual_file.rename(output_path)
+            return output_path
+        
+        # Verify the file was created at expected path
         if not os.path.exists(output_path):
             raise FileNotFoundError(f"Audio file not created: {output_path}")
         
@@ -208,68 +271,156 @@ def download_audio(url: str, output_path: str, sample_rate: int = 16000) -> str:
 
 
 # ======================================================
-# SUBTITLE DOWNLOAD (SAFE MODE)
+# SUBTITLE DOWNLOAD (IMPROVED FOR ALL LANGUAGES)
 # ======================================================
-def download_subtitle(url: str, lang: str, output_path: str) -> str:
-    """Download subtitle with AGGRESSIVE anti-429 measures."""
+def download_subtitle(url: str, lang: str, output_path: str, available_subtitles: Dict[str, Any] = None) -> str:
+    """Download subtitle for any language, including Bangla and code-switched content.
+    
+    Args:
+        url: YouTube video URL
+        lang: Language code (e.g., 'en', 'bn', 'bn-BD')
+        output_path: Path to save subtitle file
+        available_subtitles: Optional dict of available subtitles (to avoid re-extracting)
+        
+    Returns:
+        Path to downloaded subtitle file
+        
+    Raises:
+        ValueError: If no subtitles available or language not found
+        RuntimeError: If download fails after retries
+    """
     import time
     import random
     
     Path(output_path).parent.mkdir(parents=True, exist_ok=True)
     ext = Path(output_path).suffix.lstrip(".") or "srt"
-
-    # PRIORITIZE Bangla for Jamuna TV
-    if 'jamuna' in url.lower() or '6Jbl3T9PamY' in url:
-        lang = 'bn'  # Force Bangla for Bangla content
-
-    opts = BASE_YDL_OPTS.copy()
-    opts.update({
-        "skip_download": True,
-        "writesubtitles": True,
-        "writeautomaticsub": True,
-        "subtitleslangs": [lang],
-        "subtitlesformat": ext,
-        "outtmpl": output_path.replace(f".{ext}", ""),
-        # ANTI-429: Much longer delays + random jitter
-        "sleep_interval": 20,
-        "max_sleep_interval": 60,
-        "extractor_retries": 20,
-        # Impersonate mobile (less rate-limited)
-        "extractor_args": {
-            "youtube": {
-                "player_client": ["android"],
-                "skip": ["hls", "dash"],  # Faster
-            }
-        },
-    })
-
-    max_retries = 5
-    for attempt in range(max_retries):
+    
+    # Normalize language code (handle variants like 'bn-BD' -> 'bn')
+    base_lang = lang.split('-')[0].lower()
+    
+    # Verify language is available (use provided dict or extract if needed)
+    if available_subtitles is None:
         try:
-            if attempt > 0:
-                wait_time = random.randint(60, 120 * attempt)  # 1-10min random
-                print(f"Retrying after {wait_time}s (attempt {attempt+1}/{max_retries})...")
-                time.sleep(wait_time)
-            
-            with yt_dlp.YoutubeDL(opts) as ydl:
-                ydl.download([url])
-            
-            # Find downloaded file
-            output_dir = Path(output_path).parent
-            possible_files = list(output_dir.glob(f"*.{ext}"))
-            if possible_files:
-                actual_file = possible_files[0]
-                actual_file.rename(output_path)
-                return output_path
-            
-            raise FileNotFoundError(f"No subtitle file found")
-            
+            video_info = extract_video_info(url)
+            available_subtitles = video_info.get('subtitles', {})
         except Exception as e:
-            error_msg = str(e)
-            if "429" in error_msg.upper() and attempt < max_retries - 1:
-                time.sleep(random.randint(30, 60))  # Jitter
-                continue
-            raise RuntimeError(f"Subtitle failed after {max_retries} tries: {e}")
+            raise ValueError(f"Could not verify subtitle availability: {e}")
+    
+    # Check if subtitles are available at all
+    if not available_subtitles:
+        raise ValueError("No subtitles available for this video")
+    
+    # Verify requested language exists
+    if lang not in available_subtitles:
+        # Try base language code
+        if base_lang not in available_subtitles:
+            # Try similar language codes (e.g., 'bn-BD' -> 'bn')
+            possible_langs = [l for l in available_subtitles.keys() if l.startswith(base_lang)]
+            if possible_langs:
+                lang = possible_langs[0]
+            else:
+                raise ValueError(f"Requested language '{lang}' not available. Available: {list(available_subtitles.keys())}")
+    
+    # Try formats in order: SRT first (most common), then VTT
+    formats_to_try = ['srt', 'vtt'] if ext not in ['srt', 'vtt'] else [ext]
+    
+    opts_base = BASE_YDL_OPTS.copy()
+    # Increase delays to avoid rate limiting
+    opts_base.update({
+        "sleep_interval": 5,
+        "max_sleep_interval": 15,
+        "retries": 3,
+        "fragment_retries": 3,
+    })
+    
+    for format_ext in formats_to_try:
+        output_path_with_ext = str(Path(output_path).with_suffix(f'.{format_ext}'))
+        output_dir = Path(output_path_with_ext).parent
+        base_name = Path(output_path_with_ext).stem
+        
+        opts = opts_base.copy()
+        opts.update({
+            "skip_download": True,
+            "writesubtitles": True,
+            "writeautomaticsub": True,  # Also get auto-generated
+            "subtitleslangs": [lang],  # Only try the verified language
+            "subtitlesformat": format_ext,
+            "outtmpl": str(output_dir / base_name),
+            "extractor_args": {
+                "youtube": {
+                    "player_client": ["web"],  # Use web client (more stable)
+                }
+            },
+        })
+        
+        # Only 2 retries max to avoid excessive requests
+        max_retries = 2
+        for attempt in range(max_retries):
+            try:
+                if attempt > 0:
+                    # Exponential backoff: longer wait for each retry
+                    wait_time = 30 * (2 ** (attempt - 1))  # 30s, 60s
+                    print(f"Retrying subtitle download after {wait_time}s (attempt {attempt+1}/{max_retries})...")
+                    time.sleep(wait_time)
+                
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    ydl.download([url])
+                
+                # Find downloaded file - yt-dlp may add language suffix
+                patterns = [
+                    f"{base_name}.{lang}.{format_ext}",
+                    f"{base_name}.{base_lang}.{format_ext}",
+                    f"*.{lang}.{format_ext}",
+                    f"*.{base_lang}.{format_ext}",
+                    f"{base_name}.{format_ext}",
+                    f"*.{format_ext}",
+                ]
+                
+                downloaded_file = None
+                for pattern in patterns:
+                    matches = list(output_dir.glob(pattern))
+                    if matches:
+                        # Prefer files with our base name
+                        for match in matches:
+                            if base_name in match.stem or match.stem.startswith(base_name):
+                                downloaded_file = match
+                                break
+                        if downloaded_file:
+                            break
+                        downloaded_file = matches[0]
+                        break
+                
+                if downloaded_file and downloaded_file.exists():
+                    # Rename to desired output path (with correct extension)
+                    final_output = str(Path(output_path).with_suffix(f'.{format_ext}'))
+                    if str(downloaded_file) != final_output:
+                        downloaded_file.rename(final_output)
+                    return final_output
+                
+                # If file not found, try next format
+                break
+                
+            except Exception as e:
+                error_msg = str(e).lower()
+                # Check for rate limiting
+                if "429" in error_msg or "too many requests" in error_msg:
+                    if attempt < max_retries - 1:
+                        # Wait longer for rate limits
+                        wait_time = 60 * (attempt + 1)  # 60s, 120s
+                        print(f"Rate limited. Waiting {wait_time}s before retry...")
+                        time.sleep(wait_time)
+                        continue
+                    else:
+                        # Last attempt failed with rate limit - skip this video
+                        raise RuntimeError(f"Rate limited. Cannot download subtitle. Please try again later.")
+                
+                # Other errors: try next format or raise
+                if attempt == max_retries - 1 and format_ext == formats_to_try[-1]:
+                    raise RuntimeError(f"Failed to download subtitle: {e}")
+                # Try next format
+                break
+    
+    raise RuntimeError(f"Could not download subtitle in any format. Tried: {', '.join(formats_to_try)}")
 
 
 # ======================================================

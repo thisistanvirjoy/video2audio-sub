@@ -18,6 +18,10 @@ from ..downloader.youtube_downloader import (
     is_playlist_url,
 )
 from ..processor.subtitle_validator import validate_subtitle_file, flag_low_quality, parse_subtitle
+from ..utils.language_detector import (
+    detect_subtitle_file_language,
+    get_language_name,
+)
 from ..segmenter.segmenter import segment_audio_subtitle
 from ..utils.file_utils import (
     create_output_structure,
@@ -218,7 +222,17 @@ class MainWindow:
                 
                 try:
                     self._process_single_video(url, segment_length)
+                    
+                    # Add small delay between videos to avoid rate limiting
+                    if idx < total_videos:  # Don't delay after last video
+                        import time
+                        time.sleep(2)  # 2 second delay between videos
+                        
                 except Exception as e:
+                    error_msg = str(e).lower()
+                    if "no subtitles" in error_msg or "skip" in error_msg.lower():
+                        # Already logged in _process_single_video
+                        continue
                     self._log(f"Error processing video: {str(e)}")
                     continue
             
@@ -245,11 +259,18 @@ class MainWindow:
         self._log(f"Video ID: {video_id}")
         
         # Get available subtitles
-       
-        
         available_subtitles = video_info.get('subtitles', {})
         if not available_subtitles:
-            raise ValueError(f"No subtitles available for video: {url}")
+            self._log(f"⚠ Skipping video: No subtitles available")
+            return  # Skip this video instead of raising error
+        
+        # Log available subtitle languages
+        subtitle_list = []
+        for lang, flags in available_subtitles.items():
+            lang_name = get_language_name(lang)
+            subtitle_type = "auto" if flags.get('auto', False) else "manual"
+            subtitle_list.append(f"{lang_name} ({lang}) [{subtitle_type}]")
+        self._log(f"Available subtitles: {', '.join(subtitle_list)}")
         
         # Smart language selection
         selected_lang = self.language_var.get()
@@ -291,7 +312,8 @@ class MainWindow:
         
         # Log what type of subtitle we're using
         subtitle_type = "auto-generated" if available_subtitles[selected_lang].get('auto', False) else "manual"
-        self._log(f"Using subtitle language: {selected_lang} ({subtitle_type})")
+        lang_name = get_language_name(selected_lang)
+        self._log(f"Using subtitle language: {selected_lang} ({lang_name}) - {subtitle_type}")
         
         # Create output structure
         output_paths = create_output_structure(os.getcwd())
@@ -307,22 +329,66 @@ class MainWindow:
         self.root.after(0, lambda: self.progress_var.set("Downloading subtitle..."))
         self._log("Downloading subtitle...")
         temp_subtitle_path = str(self.temp_dir / f"{video_id}.srt")
-        try:
-            download_subtitle(url, selected_lang, temp_subtitle_path)
-        except:
-            # Try VTT format if SRT fails
-            temp_subtitle_path = str(self.temp_dir / f"{video_id}.vtt")
-            download_subtitle(url, selected_lang, temp_subtitle_path)
         
-        self._log("Subtitle downloaded")
+        try:
+            # Pass available_subtitles to avoid re-extracting video info
+            download_subtitle(url, selected_lang, temp_subtitle_path, available_subtitles)
+            self._log("Subtitle downloaded")
+        except ValueError as e:
+            # No subtitles available or language not found - skip video
+            self._log(f"⚠ Skipping video: {str(e)}")
+            return
+        except RuntimeError as e:
+            error_msg = str(e).lower()
+            if "rate limit" in error_msg or "429" in error_msg:
+                self._log(f"⚠ Skipping video: Rate limited. Please wait before trying again.")
+                return
+            # Try VTT format if SRT fails (non-rate-limit error)
+            try:
+                temp_subtitle_path = str(self.temp_dir / f"{video_id}.vtt")
+                download_subtitle(url, selected_lang, temp_subtitle_path, available_subtitles)
+                self._log("Subtitle downloaded (VTT format)")
+            except Exception as e2:
+                self._log(f"⚠ Skipping video: Could not download subtitle: {str(e2)}")
+                return
+        except Exception as e:
+            self._log(f"⚠ Skipping video: Subtitle download failed: {str(e)}")
+            return
         
         # Validate subtitle
         validation = validate_subtitle_file(temp_subtitle_path)
         if not validation['valid']:
             raise ValueError(f"Subtitle validation failed: {', '.join(validation['errors'])}")
         
-        # Check quality
+        # Parse and detect language
         subtitle_data = parse_subtitle(temp_subtitle_path)
+        
+        # Detect actual language of subtitle content
+        self._log("Detecting subtitle language...")
+        lang_detection = detect_subtitle_file_language(subtitle_data)
+        detected_lang = lang_detection.get('primary_language', 'unknown')
+        detected_name = lang_detection.get('primary_name', 'Unknown')
+        confidence = lang_detection.get('confidence', 0.0)
+        is_mixed = lang_detection.get('is_mixed', False)
+        
+        if detected_lang != 'unknown':
+            lang_info = f"Detected language: {detected_name} (code: {detected_lang}, confidence: {confidence:.2%})"
+            if is_mixed:
+                lang_info += " [Code-switched/mixed content]"
+            
+            # Show detected languages if multiple
+            detected_langs = lang_detection.get('languages', [])
+            if len(detected_langs) > 1:
+                other_langs = ', '.join([f"{l['name']} ({l['confidence']:.1%})" for l in detected_langs[1:3]])
+                lang_info += f" | Also detected: {other_langs}"
+            
+            self._log(lang_info)
+            
+            # Warn if requested language doesn't match detected
+            if selected_lang.split('-')[0].lower() != detected_lang.lower():
+                self._log(f"Note: Requested language ({selected_lang}) differs from detected language ({detected_lang})")
+        
+        # Check quality
         quality_warnings = flag_low_quality(subtitle_data)
         if quality_warnings:
             self._log(f"Quality warnings: {', '.join(quality_warnings)}")
