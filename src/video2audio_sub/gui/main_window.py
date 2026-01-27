@@ -1,12 +1,13 @@
 """Main GUI window implementation using Tkinter."""
 
 import os
+import shutil
 import threading
 import tempfile
 from pathlib import Path
 from tkinter import (
     Tk, Frame, Label, Text, Button, Entry, StringVar, OptionMenu,
-    Scrollbar, ttk, messagebox, DISABLED, NORMAL, END
+    Scrollbar, ttk, messagebox, DISABLED, NORMAL, END, BooleanVar, Checkbutton
 )
 from typing import Optional, List, Dict, Any
 
@@ -23,6 +24,7 @@ from ..utils.language_detector import (
     get_language_name,
 )
 from ..segmenter.segmenter import segment_audio_subtitle
+from ..segmenter.segmenter import segment_audio_vad_asr
 from ..utils.file_utils import (
     create_output_structure,
     generate_metadata_csv,
@@ -81,6 +83,100 @@ class MainWindow:
         self.segment_length_var = StringVar(value=str(DEFAULT_SEGMENT_LENGTH))
         segment_entry = Entry(segment_frame, textvariable=self.segment_length_var, width=10)
         segment_entry.pack(side='left')
+
+        # ASR settings
+        asr_frame = Frame(main_frame)
+        asr_frame.pack(fill='x', pady=(0, 10))
+
+        self.use_asr_var = BooleanVar(value=True)
+        use_asr_checkbox = Checkbutton(asr_frame, text="Use ASR (Whisper.cpp)", variable=self.use_asr_var)
+        use_asr_checkbox.pack(side='left', padx=(0, 10))
+
+        self.use_subtitles_var = BooleanVar(value=False)
+        use_subtitles_checkbox = Checkbutton(asr_frame, text="Use subtitles if available", variable=self.use_subtitles_var)
+        use_subtitles_checkbox.pack(side='left')
+
+        model_frame = Frame(main_frame)
+        model_frame.pack(fill='x', pady=(0, 10))
+
+        model_label = Label(model_frame, text="Whisper.cpp Model Path:", font=('Arial', 10, 'bold'))
+        model_label.pack(side='left', padx=(0, 10))
+
+        self.whisper_model_var = StringVar(value="")
+        model_entry = Entry(model_frame, textvariable=self.whisper_model_var, width=50)
+        model_entry.pack(side='left', fill='x', expand=True)
+
+        bin_frame = Frame(main_frame)
+        bin_frame.pack(fill='x', pady=(0, 10))
+
+        bin_label = Label(bin_frame, text="Whisper.cpp Binary:", font=('Arial', 10, 'bold'))
+        bin_label.pack(side='left', padx=(0, 10))
+
+        self.whisper_bin_var = StringVar(value="whisper")
+        bin_entry = Entry(bin_frame, textvariable=self.whisper_bin_var, width=30)
+        bin_entry.pack(side='left')
+
+        threads_label = Label(bin_frame, text="Threads:", font=('Arial', 10, 'bold'))
+        threads_label.pack(side='left', padx=(10, 5))
+
+        self.whisper_threads_var = StringVar(value="4")
+        threads_entry = Entry(bin_frame, textvariable=self.whisper_threads_var, width=5)
+        threads_entry.pack(side='left')
+
+        cookies_frame = Frame(main_frame)
+        cookies_frame.pack(fill='x', pady=(0, 10))
+
+        cookies_label = Label(cookies_frame, text="Cookies File (yt-dlp):", font=('Arial', 10, 'bold'))
+        cookies_label.pack(side='left', padx=(0, 10))
+
+        self.cookies_file_var = StringVar(value="")
+        cookies_entry = Entry(cookies_frame, textvariable=self.cookies_file_var, width=50)
+        cookies_entry.pack(side='left', fill='x', expand=True)
+
+        impersonate_frame = Frame(main_frame)
+        impersonate_frame.pack(fill='x', pady=(0, 10))
+
+        impersonate_label = Label(impersonate_frame, text="Impersonate (yt-dlp):", font=('Arial', 10, 'bold'))
+        impersonate_label.pack(side='left', padx=(0, 10))
+
+        self.impersonate_var = StringVar(value="none")
+        impersonate_menu = OptionMenu(impersonate_frame, self.impersonate_var, "none", "chrome", "firefox", "edge")
+        impersonate_menu.pack(side='left', padx=(0, 10))
+
+        js_frame = Frame(main_frame)
+        js_frame.pack(fill='x', pady=(0, 10))
+
+        js_label = Label(js_frame, text="JS Runtime (yt-dlp):", font=('Arial', 10, 'bold'))
+        js_label.pack(side='left', padx=(0, 10))
+
+        self.js_runtime_var = StringVar(value="auto")
+        js_menu = OptionMenu(js_frame, self.js_runtime_var, "auto", "node", "bun", "deno")
+        js_menu.pack(side='left')
+
+        normalize_frame = Frame(main_frame)
+        normalize_frame.pack(fill='x', pady=(0, 10))
+
+        normalize_label = Label(normalize_frame, text="Normalization:", font=('Arial', 10, 'bold'))
+        normalize_label.pack(side='left', padx=(0, 10))
+
+        self.script_mode_var = StringVar(value="mixed")
+        script_menu = OptionMenu(normalize_frame, self.script_mode_var, "mixed", "latin_banglish")
+        script_menu.pack(side='left', padx=(0, 10))
+
+        self.remove_fillers_var = BooleanVar(value=False)
+        fillers_checkbox = Checkbutton(normalize_frame, text="Remove fillers", variable=self.remove_fillers_var)
+        fillers_checkbox.pack(side='left')
+
+        confidence_frame = Frame(main_frame)
+        confidence_frame.pack(fill='x', pady=(0, 10))
+
+        self.filter_low_confidence_var = BooleanVar(value=False)
+        confidence_checkbox = Checkbutton(
+            confidence_frame,
+            text="Filter low confidence segments",
+            variable=self.filter_low_confidence_var,
+        )
+        confidence_checkbox.pack(side='left')
         
         # Buttons
         button_frame = Frame(main_frame)
@@ -172,6 +268,18 @@ class MainWindow:
         except ValueError as e:
             messagebox.showerror("Error", f"Invalid segment length: {e}")
             return
+
+        # Validate ASR/subtitle settings
+        use_asr = self.use_asr_var.get()
+        use_subtitles = self.use_subtitles_var.get()
+
+        if not use_asr and not use_subtitles:
+            messagebox.showerror("Error", "Enable ASR and/or subtitles to process videos.")
+            return
+
+        if use_asr and not self.whisper_model_var.get().strip():
+            messagebox.showerror("Error", "Whisper.cpp model path is required for ASR.")
+            return
         
         # Start processing in background thread
         self.stop_processing = False
@@ -195,6 +303,13 @@ class MainWindow:
         """Process list of URLs in a background thread."""
         try:
             all_urls = []
+            cookies_file = self.cookies_file_var.get().strip() or None
+            impersonate = self.impersonate_var.get().strip()
+            js_runtime = self.js_runtime_var.get().strip()
+            if impersonate == "none":
+                impersonate = None
+            if js_runtime == "auto":
+                js_runtime = None
             
             # Expand playlists
             for url in urls:
@@ -203,7 +318,12 @@ class MainWindow:
                 
                 if is_playlist_url(url):
                     self._log(f"Expanding playlist: {url}")
-                    playlist_urls = expand_playlist(url)
+                    playlist_urls = expand_playlist(
+                        url,
+                        cookies_file=cookies_file,
+                        impersonate=impersonate,
+                        js_runtime=js_runtime,
+                    )
                     all_urls.extend(playlist_urls)
                     self._log(f"Found {len(playlist_urls)} videos in playlist")
                 else:
@@ -251,7 +371,20 @@ class MainWindow:
         """Process a single video URL."""
         # Extract video info
         self.root.after(0, lambda: self.progress_var.set("Extracting video info..."))
-        video_info = extract_video_info(url)
+        cookies_file = self.cookies_file_var.get().strip() or None
+        impersonate = self.impersonate_var.get().strip()
+        js_runtime = self.js_runtime_var.get().strip()
+        if impersonate == "none":
+            impersonate = None
+        if js_runtime == "auto":
+            js_runtime = None
+
+        video_info = extract_video_info(
+            url,
+            cookies_file=cookies_file,
+            impersonate=impersonate,
+            js_runtime=js_runtime,
+        )
         video_id = video_info['id']
         title = video_info.get('title', 'Unknown')
         
@@ -260,22 +393,27 @@ class MainWindow:
         
         # Get available subtitles
         available_subtitles = video_info.get('subtitles', {})
-        if not available_subtitles:
-            self._log(f"⚠ Skipping video: No subtitles available")
-            return  # Skip this video instead of raising error
-        
-        # Log available subtitle languages
-        subtitle_list = []
-        for lang, flags in available_subtitles.items():
-            lang_name = get_language_name(lang)
-            subtitle_type = "auto" if flags.get('auto', False) else "manual"
-            subtitle_list.append(f"{lang_name} ({lang}) [{subtitle_type}]")
-        self._log(f"Available subtitles: {', '.join(subtitle_list)}")
+        use_asr = self.use_asr_var.get()
+        use_subtitles = self.use_subtitles_var.get()
+
+        if available_subtitles:
+            subtitle_list = []
+            for lang, flags in available_subtitles.items():
+                lang_name = get_language_name(lang)
+                subtitle_type = "auto" if flags.get('auto', False) else "manual"
+                subtitle_list.append(f"{lang_name} ({lang}) [{subtitle_type}]")
+            self._log(f"Available subtitles: {', '.join(subtitle_list)}")
+        else:
+            self._log("No subtitles available for this video.")
+
+        if use_subtitles and not available_subtitles and not use_asr:
+            self._log("⚠ Skipping video: No subtitles available and ASR disabled.")
+            return
         
         # Smart language selection
-        selected_lang = self.language_var.get()
+        selected_lang = self.language_var.get() if use_subtitles and available_subtitles else None
         
-        if not selected_lang or selected_lang not in available_subtitles:
+        if use_subtitles and available_subtitles and (not selected_lang or selected_lang not in available_subtitles):
             # Priority order for auto-generated subtitles:
             # 1. Auto-generated in common languages
             # 2. Any auto-generated
@@ -309,11 +447,11 @@ class MainWindow:
                 selected_lang = list(available_subtitles.keys())[0]
             
             self.root.after(0, lambda: self.language_var.set(selected_lang))
-        
-        # Log what type of subtitle we're using
-        subtitle_type = "auto-generated" if available_subtitles[selected_lang].get('auto', False) else "manual"
-        lang_name = get_language_name(selected_lang)
-        self._log(f"Using subtitle language: {selected_lang} ({lang_name}) - {subtitle_type}")
+
+        if use_subtitles and available_subtitles and selected_lang:
+            subtitle_type = "auto-generated" if available_subtitles[selected_lang].get('auto', False) else "manual"
+            lang_name = get_language_name(selected_lang)
+            self._log(f"Using subtitle language: {selected_lang} ({lang_name}) - {subtitle_type}")
         
         # Create output structure
         output_paths = create_output_structure(os.getcwd())
@@ -322,104 +460,141 @@ class MainWindow:
         self.root.after(0, lambda: self.progress_var.set("Downloading audio..."))
         self._log("Downloading audio...")
         temp_audio_path = str(self.temp_dir / f"{video_id}.wav")
-        download_audio(url, temp_audio_path, DEFAULT_SAMPLE_RATE)
-        self._log("Audio downloaded")
-        
-        # Download subtitle
-        self.root.after(0, lambda: self.progress_var.set("Downloading subtitle..."))
-        self._log("Downloading subtitle...")
-        temp_subtitle_path = str(self.temp_dir / f"{video_id}.srt")
-        
-        try:
-            # Pass available_subtitles to avoid re-extracting video info
-            download_subtitle(url, selected_lang, temp_subtitle_path, available_subtitles)
-            self._log("Subtitle downloaded")
-        except ValueError as e:
-            # No subtitles available or language not found - skip video
-            self._log(f"⚠ Skipping video: {str(e)}")
-            return
-        except RuntimeError as e:
-            error_msg = str(e).lower()
-            if "rate limit" in error_msg or "429" in error_msg:
-                self._log(f"⚠ Skipping video: Rate limited. Please wait before trying again.")
-                return
-            # Try VTT format if SRT fails (non-rate-limit error)
-            try:
-                temp_subtitle_path = str(self.temp_dir / f"{video_id}.vtt")
-                download_subtitle(url, selected_lang, temp_subtitle_path, available_subtitles)
-                self._log("Subtitle downloaded (VTT format)")
-            except Exception as e2:
-                self._log(f"⚠ Skipping video: Could not download subtitle: {str(e2)}")
-                return
-        except Exception as e:
-            self._log(f"⚠ Skipping video: Subtitle download failed: {str(e)}")
-            return
-        
-        # Validate subtitle
-        validation = validate_subtitle_file(temp_subtitle_path)
-        if not validation['valid']:
-            raise ValueError(f"Subtitle validation failed: {', '.join(validation['errors'])}")
-        
-        # Parse and detect language
-        subtitle_data = parse_subtitle(temp_subtitle_path)
-        
-        # Detect actual language of subtitle content
-        self._log("Detecting subtitle language...")
-        lang_detection = detect_subtitle_file_language(subtitle_data)
-        detected_lang = lang_detection.get('primary_language', 'unknown')
-        detected_name = lang_detection.get('primary_name', 'Unknown')
-        confidence = lang_detection.get('confidence', 0.0)
-        is_mixed = lang_detection.get('is_mixed', False)
-        
-        if detected_lang != 'unknown':
-            lang_info = f"Detected language: {detected_name} (code: {detected_lang}, confidence: {confidence:.2%})"
-            if is_mixed:
-                lang_info += " [Code-switched/mixed content]"
-            
-            # Show detected languages if multiple
-            detected_langs = lang_detection.get('languages', [])
-            if len(detected_langs) > 1:
-                other_langs = ', '.join([f"{l['name']} ({l['confidence']:.1%})" for l in detected_langs[1:3]])
-                lang_info += f" | Also detected: {other_langs}"
-            
-            self._log(lang_info)
-            
-            # Warn if requested language doesn't match detected
-            if selected_lang.split('-')[0].lower() != detected_lang.lower():
-                self._log(f"Note: Requested language ({selected_lang}) differs from detected language ({detected_lang})")
-        
-        # Check quality
-        quality_warnings = flag_low_quality(subtitle_data)
-        if quality_warnings:
-            self._log(f"Quality warnings: {', '.join(quality_warnings)}")
-        
-        # Segment audio and subtitle
-        self.root.after(0, lambda: self.progress_var.set("Segmenting audio and subtitle..."))
-        self._log("Segmenting...")
-        segments_metadata = segment_audio_subtitle(
+        download_audio(
+            url,
             temp_audio_path,
-            temp_subtitle_path,
-            segment_length,
-            output_paths['base'],
-            video_id
+            DEFAULT_SAMPLE_RATE,
+            cookies_file=cookies_file,
+            impersonate=impersonate,
+            js_runtime=js_runtime,
         )
-        
-        self._log(f"Created {len(segments_metadata)} segments")
-        
-        # Generate metadata CSV
-        generate_metadata_csv(output_paths['base'], segments_metadata)
-        self._log(f"Metadata saved to {output_paths['base']}/metadata.csv")
-        
-        # Clean up temp files
+        self._log("Audio downloaded")
         try:
-            if os.path.exists(temp_audio_path):
-                os.remove(temp_audio_path)
-            if os.path.exists(temp_subtitle_path):
-                os.remove(temp_subtitle_path)
-        except:
-            pass
+            raw_output_path = Path(output_paths["raw"]) / f"{video_id}.wav"
+            shutil.copy2(temp_audio_path, raw_output_path)
+        except Exception as e:
+            self._log(f"Warning: Failed to save raw audio: {str(e)}")
+
+        def cleanup_temp(subtitle_path: str = None):
+            try:
+                if os.path.exists(temp_audio_path):
+                    os.remove(temp_audio_path)
+                if subtitle_path and os.path.exists(subtitle_path):
+                    os.remove(subtitle_path)
+            except Exception:
+                pass
         
-        self._log(f"✓ Video processed successfully: {len(segments_metadata)} segments created")
+        if use_subtitles and available_subtitles and selected_lang:
+            self.root.after(0, lambda: self.progress_var.set("Downloading subtitle..."))
+            self._log("Downloading subtitle...")
+            temp_subtitle_path = str(self.temp_dir / f"{video_id}.srt")
+
+            try:
+                download_subtitle(
+                    url,
+                    selected_lang,
+                    temp_subtitle_path,
+                    available_subtitles,
+                    cookies_file=cookies_file,
+                    impersonate=impersonate,
+                    js_runtime=js_runtime,
+                )
+                self._log("Subtitle downloaded")
+            except Exception as e:
+                self._log(f"⚠ Subtitles unavailable: {str(e)}")
+                if not use_asr:
+                    cleanup_temp(temp_subtitle_path)
+                    return
+                self._log("Falling back to ASR pipeline...")
+                temp_subtitle_path = None
+
+            if temp_subtitle_path:
+                validation = validate_subtitle_file(temp_subtitle_path)
+                if not validation['valid']:
+                    raise ValueError(f"Subtitle validation failed: {', '.join(validation['errors'])}")
+
+                subtitle_data = parse_subtitle(temp_subtitle_path)
+
+                self._log("Detecting subtitle language...")
+                lang_detection = detect_subtitle_file_language(subtitle_data)
+                detected_lang = lang_detection.get('primary_language', 'unknown')
+                detected_name = lang_detection.get('primary_name', 'Unknown')
+                confidence = lang_detection.get('confidence', 0.0)
+                is_mixed = lang_detection.get('is_mixed', False)
+
+                if detected_lang != 'unknown':
+                    lang_info = f"Detected language: {detected_name} (code: {detected_lang}, confidence: {confidence:.2%})"
+                    if is_mixed:
+                        lang_info += " [Code-switched/mixed content]"
+
+                    detected_langs = lang_detection.get('languages', [])
+                    if len(detected_langs) > 1:
+                        other_langs = ', '.join([f"{l['name']} ({l['confidence']:.1%})" for l in detected_langs[1:3]])
+                        lang_info += f" | Also detected: {other_langs}"
+
+                    self._log(lang_info)
+
+                    if selected_lang.split('-')[0].lower() != detected_lang.lower():
+                        self._log(
+                            f"Note: Requested language ({selected_lang}) differs from detected language ({detected_lang})"
+                        )
+
+                quality_warnings = flag_low_quality(subtitle_data)
+                if quality_warnings:
+                    self._log(f"Quality warnings: {', '.join(quality_warnings)}")
+
+                self.root.after(0, lambda: self.progress_var.set("Segmenting audio and subtitle..."))
+                self._log("Segmenting with subtitles...")
+                segments_metadata = segment_audio_subtitle(
+                    temp_audio_path,
+                    temp_subtitle_path,
+                    segment_length,
+                    output_paths['base'],
+                    video_id
+                )
+
+                self._log(f"Created {len(segments_metadata)} subtitle-based segments")
+                generate_metadata_csv(output_paths['base'], segments_metadata)
+                self._log(f"Metadata saved to {output_paths['base']}/metadata.csv")
+                cleanup_temp(temp_subtitle_path)
+                return
+
+        if use_asr:
+            self.root.after(0, lambda: self.progress_var.set("Segmenting with VAD + ASR..."))
+            self._log("Segmenting with VAD + ASR...")
+
+            whisper_model = self.whisper_model_var.get().strip()
+            whisper_bin = self.whisper_bin_var.get().strip() or "whisper"
+            try:
+                whisper_threads = int(self.whisper_threads_var.get().strip())
+            except ValueError:
+                whisper_threads = 4
+
+            segments_metadata = segment_audio_vad_asr(
+                temp_audio_path,
+                output_paths['base'],
+                video_id,
+                whisper_model_path=whisper_model,
+                whisper_bin=whisper_bin,
+                language="auto",
+                threads=whisper_threads,
+                vad_aggressiveness=2,
+                min_speech_s=2.0,
+                max_speech_s=30.0,
+                remove_fillers=self.remove_fillers_var.get(),
+                script_mode=self.script_mode_var.get(),
+                filter_low_confidence=self.filter_low_confidence_var.get(),
+            )
+
+            self._log(f"Created {len(segments_metadata)} ASR segments")
+            generate_metadata_csv(output_paths['base'], segments_metadata)
+            self._log(f"Metadata saved to {output_paths['base']}/metadata.csv")
+            cleanup_temp()
+            return
+
+        self._log("⚠ No processing pipeline selected.")
+        cleanup_temp()
+        return
     
     def _on_processing_finished(self):
         """Called when processing is finished."""

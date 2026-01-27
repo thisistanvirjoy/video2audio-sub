@@ -1,4 +1,7 @@
-yt-dlp>=2023.10.0
+yt-dlp[default]>=2023.10.0
 pysrt>=1.1.2
 webvtt-py>=0.4.6
 langdetect>=1.0.9
+webrtcvad>=2.0.10
+indic-transliteration>=2.3.40
+setuptools>=61.0,<81

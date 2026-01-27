@@ -7,6 +7,7 @@ This guide will help you test the video2audio-sub application locally before cre
 1. **Python 3.9+** - Already installed ✓
 2. **FFmpeg** - Required for audio processing
 3. **python3-tk** - Required for GUI (Tkinter)
+4. **Whisper.cpp binary + model** - Required for ASR mode
 
 ## Quick Start
 
@@ -35,6 +36,10 @@ This script will:
    ```
    - `ffmpeg` - Required for audio processing
    - `python3-tk` - Required for GUI (Tkinter)
+2. **Install whisper.cpp and model (ASR mode):**
+   - Build or install whisper.cpp binary
+   - Download a model (e.g., `ggml-base.bin`)
+   - Provide model path in the GUI
 
 2. **Create virtual environment (recommended):**
    ```bash
@@ -82,7 +87,8 @@ video2audio-sub
 
 2. **Test with a YouTube video:**
    - Paste a YouTube URL (e.g., `https://www.youtube.com/watch?v=dQw4w9WgXcQ`)
-   - Ensure the video has subtitles available
+   - Enable ASR or subtitles (or both)
+   - Provide Whisper.cpp model path (ASR mode)
    - Set segment length (default: 30 seconds)
    - Click "Process"
    - Monitor the status log
@@ -90,9 +96,10 @@ video2audio-sub
 3. **Check output:**
    - After processing, check the `output/` directory
    - You should see:
-     - `audio/` folder with .wav files
-     - `text/` folder with .txt files
-     - `metadata.csv` file
+    - `audio/` folder with .wav files
+    - `raw/` folder with raw full-length audio
+    - `text/` folder with .txt files
+    - `metadata.csv` file
 
 ## Troubleshooting
 
@@ -107,6 +114,10 @@ video2audio-sub
 ### Import errors
 - Make sure virtual environment is activated
 - Reinstall dependencies: `pip install -e .`
+
+### Whisper.cpp not found
+- Ensure `whisper` binary is in PATH, or specify full path in GUI
+- Ensure model file exists and path is correct
 
 ### No subtitles available
 - Some YouTube videos don't have subtitles

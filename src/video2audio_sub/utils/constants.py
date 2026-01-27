@@ -12,4 +12,5 @@ OUTPUT_DIR_NAME = "output"
 # Subdirectories within output
 AUDIO_SUBDIR = "audio"
 TEXT_SUBDIR = "text"
+RAW_SUBDIR = "raw"
 METADATA_FILENAME = "metadata.csv"

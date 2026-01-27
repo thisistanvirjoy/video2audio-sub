@@ -9,6 +9,11 @@ from ..processor.subtitle_validator import (
     parse_subtitle,
 )
 from ..processor.audio_processor import extract_segment, get_audio_duration
+from ..processor.asr_whispercpp import transcribe_audio
+from ..processor.confidence_scorer import compute_confidence
+from ..processor.text_normalizer import normalize_text
+from ..processor.vad_processor import detect_speech_segments, VadSegment
+from ..utils.language_detector import detect_subtitle_language
 from ..utils.file_utils import save_text_segment
 from ..utils.constants import DEFAULT_SEGMENT_LENGTH
 
@@ -122,8 +127,12 @@ def create_segments(
             save_text_segment(text, text_path_segment)
             
             # Record metadata
+            lang_info = detect_subtitle_language(text)
+            language_mix = "mixed" if lang_info.get("is_mixed") else lang_info.get("primary_language")
+
             segments_metadata.append({
                 'video_id': video_id,
+                'segment_id': f"{video_id}_{segment_index:03d}",
                 'segment_index': segment_index,
                 'audio_path': audio_filename,
                 'text_path': text_filename,
@@ -131,6 +140,9 @@ def create_segments(
                 'start_time': start_time,
                 'end_time': segment['end_time'],
                 'text_length': len(text),
+                'transcription_source': 'subtitle',
+                'language_mix': language_mix,
+                'language_confidence': lang_info.get("confidence"),
             })
             
         except Exception as e:
@@ -196,6 +208,122 @@ def segment_audio_subtitle(
     # Create audio and text files for each segment
     segments_metadata = create_segments(audio_path, aligned_segments, output_dir, video_id)
     
+    return segments_metadata
+
+
+def segment_audio_vad_asr(
+    audio_path: str,
+    output_dir: str,
+    video_id: str,
+    whisper_model_path: str,
+    whisper_bin: str = "whisper",
+    language: str = "auto",
+    threads: int = 4,
+    vad_aggressiveness: int = 2,
+    min_speech_s: float = 2.0,
+    max_speech_s: float = 30.0,
+    remove_fillers: bool = False,
+    script_mode: str = "mixed",
+    filter_low_confidence: bool = False,
+) -> List[Dict[str, Any]]:
+    """Segment audio with VAD and transcribe with whisper.cpp."""
+    if not os.path.exists(audio_path):
+        raise FileNotFoundError(f"Audio file not found: {audio_path}")
+
+    vad_segments = detect_speech_segments(
+        audio_path,
+        aggressiveness=vad_aggressiveness,
+        min_speech_s=min_speech_s,
+        max_speech_s=max_speech_s,
+    )
+
+    if not vad_segments:
+        return []
+
+    audio_output_dir = Path(output_dir) / "audio"
+    text_output_dir = Path(output_dir) / "text"
+    audio_output_dir.mkdir(parents=True, exist_ok=True)
+    text_output_dir.mkdir(parents=True, exist_ok=True)
+
+    segments_metadata: List[Dict[str, Any]] = []
+    segment_index = 0
+
+    for seg in vad_segments:
+        start_time = seg.start
+        end_time = seg.end
+        duration = end_time - start_time
+
+        audio_filename = f"{video_id}_{segment_index:03d}.wav"
+        text_filename = f"{video_id}_{segment_index:03d}.txt"
+        audio_path_segment = str(audio_output_dir / audio_filename)
+        text_path_segment = str(text_output_dir / text_filename)
+
+        try:
+            extract_segment(audio_path, start_time, duration, audio_path_segment)
+
+            whisper_result = transcribe_audio(
+                audio_path_segment,
+                model_path=whisper_model_path,
+                whisper_bin=whisper_bin,
+                language=language,
+                threads=threads,
+                output_dir=str(audio_output_dir),
+            )
+
+            normalized_text = normalize_text(
+                whisper_result.text,
+                script_mode=script_mode,
+                remove_fillers=remove_fillers,
+            )
+
+            if not normalized_text or len(normalized_text.strip()) < 3:
+                continue
+
+            lang_info = detect_subtitle_language(normalized_text)
+            language_mix = "mixed" if lang_info.get("is_mixed") else lang_info.get("primary_language")
+            language_confidence = lang_info.get("confidence")
+
+            confidence = compute_confidence(
+                avg_logprob=whisper_result.avg_logprob,
+                no_speech_prob=whisper_result.no_speech_prob,
+                speech_ratio=1.0,
+                duration=duration,
+                text=normalized_text,
+            )
+
+            if filter_low_confidence and confidence.bucket == "low":
+                continue
+
+            save_text_segment(normalized_text, text_path_segment)
+
+            segments_metadata.append(
+                {
+                    "video_id": video_id,
+                    "segment_id": f"{video_id}_{segment_index:03d}",
+                    "segment_index": segment_index,
+                    "audio_path": audio_filename,
+                    "text_path": text_filename,
+                    "duration": duration,
+                    "start_time": start_time,
+                    "end_time": end_time,
+                    "text_length": len(normalized_text),
+                    "confidence_score": confidence.score,
+                    "confidence_bucket": confidence.bucket,
+                    "transcription_source": "asr",
+                    "asr_language": whisper_result.language,
+                    "language_mix": language_mix,
+                    "language_confidence": language_confidence,
+                    "avg_logprob": whisper_result.avg_logprob,
+                    "no_speech_prob": whisper_result.no_speech_prob,
+                }
+            )
+
+            segment_index += 1
+
+        except Exception as e:
+            print(f"  Warning: Failed to process VAD segment: {str(e)}")
+            continue
+
     return segments_metadata
 
 

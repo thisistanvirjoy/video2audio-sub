@@ -88,7 +88,12 @@ else:
 # ======================================================
 # VIDEO INFO (SINGLE REQUEST ONLY)
 # ======================================================
-def extract_video_info(url: str) -> Dict[str, Any]:
+def extract_video_info(
+    url: str,
+    cookies_file: str = None,
+    impersonate: str = None,
+    js_runtime: str = None,
+) -> Dict[str, Any]:
     """Extract video metadata and subtitle availability.
     
     Args:
@@ -99,30 +104,42 @@ def extract_video_info(url: str) -> Dict[str, Any]:
     """
     opts = BASE_YDL_OPTS.copy()
     opts["skip_download"] = True
+    if cookies_file:
+        opts["cookiefile"] = cookies_file
+    if impersonate:
+        opts["impersonate"] = impersonate
+    if js_runtime:
+        opts["js_runtime"] = js_runtime
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
             info = ydl.extract_info(url, download=False)
-
-        subtitles = {}
-        for src, key in (
-            (info.get("subtitles", {}), "manual"),
-            (info.get("automatic_captions", {}), "auto"),
-        ):
-            for lang in src:
-                subtitles.setdefault(lang, {"manual": False, "auto": False})
-                subtitles[lang][key] = True
-
-        return {
-            "id": info.get("id"),
-            "title": info.get("title"),
-            "duration": info.get("duration"),
-            "subtitles": subtitles,
-            "url": url,
-        }
-
     except Exception as e:
-        raise ValueError(f"Failed to extract video info: {e}")
+        error_msg = str(e)
+        if impersonate and "Impersonate target" in error_msg:
+            # Retry without impersonation if target is unavailable
+            opts.pop("impersonate", None)
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+        else:
+            raise ValueError(f"Failed to extract video info: {e}")
+
+    subtitles = {}
+    for src, key in (
+        (info.get("subtitles", {}), "manual"),
+        (info.get("automatic_captions", {}), "auto"),
+    ):
+        for lang in src:
+            subtitles.setdefault(lang, {"manual": False, "auto": False})
+            subtitles[lang][key] = True
+
+    return {
+        "id": info.get("id"),
+        "title": info.get("title"),
+        "duration": info.get("duration"),
+        "subtitles": subtitles,
+        "url": url,
+    }
 
 
 # ======================================================
@@ -158,7 +175,14 @@ def get_available_subtitles(video_id: str, url: str) -> List[Dict[str, Any]]:
 # ======================================================
 # AUDIO DOWNLOAD (WAV)
 # ======================================================
-def download_audio(url: str, output_path: str, sample_rate: int = 16000) -> str:
+def download_audio(
+    url: str,
+    output_path: str,
+    sample_rate: int = 16000,
+    cookies_file: str = None,
+    impersonate: str = None,
+    js_runtime: str = None,
+) -> str:
     """Download audio and convert to WAV format.
     
     Optimized for long videos with better memory management.
@@ -183,6 +207,12 @@ def download_audio(url: str, output_path: str, sample_rate: int = 16000) -> str:
 
     # For long videos, use optimized settings
     opts = BASE_YDL_OPTS.copy()
+    if cookies_file:
+        opts["cookiefile"] = cookies_file
+    if impersonate:
+        opts["impersonate"] = impersonate
+    if js_runtime:
+        opts["js_runtime"] = js_runtime
     
     # Get video info to check duration
     try:
@@ -267,13 +297,34 @@ def download_audio(url: str, output_path: str, sample_rate: int = 16000) -> str:
         return output_path
         
     except Exception as e:
+        error_msg = str(e)
+        if impersonate and "Impersonate target" in error_msg:
+            opts.pop("impersonate", None)
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([url])
+            # Continue to file detection below
+            output_dir = Path(output_path).parent
+            wav_files = list(output_dir.glob("*.wav"))
+            if wav_files:
+                actual_file = wav_files[0]
+                if str(actual_file) != output_path:
+                    actual_file.rename(output_path)
+                return output_path
         raise RuntimeError(f"Failed to download audio: {e}")
 
 
 # ======================================================
 # SUBTITLE DOWNLOAD (IMPROVED FOR ALL LANGUAGES)
 # ======================================================
-def download_subtitle(url: str, lang: str, output_path: str, available_subtitles: Dict[str, Any] = None) -> str:
+def download_subtitle(
+    url: str,
+    lang: str,
+    output_path: str,
+    available_subtitles: Dict[str, Any] = None,
+    cookies_file: str = None,
+    impersonate: str = None,
+    js_runtime: str = None,
+) -> str:
     """Download subtitle for any language, including Bangla and code-switched content.
     
     Args:
@@ -301,7 +352,12 @@ def download_subtitle(url: str, lang: str, output_path: str, available_subtitles
     # Verify language is available (use provided dict or extract if needed)
     if available_subtitles is None:
         try:
-            video_info = extract_video_info(url)
+            video_info = extract_video_info(
+                url,
+                cookies_file=cookies_file,
+                impersonate=impersonate,
+                js_runtime=js_runtime,
+            )
             available_subtitles = video_info.get('subtitles', {})
         except Exception as e:
             raise ValueError(f"Could not verify subtitle availability: {e}")
@@ -325,6 +381,12 @@ def download_subtitle(url: str, lang: str, output_path: str, available_subtitles
     formats_to_try = ['srt', 'vtt'] if ext not in ['srt', 'vtt'] else [ext]
     
     opts_base = BASE_YDL_OPTS.copy()
+    if cookies_file:
+        opts_base["cookiefile"] = cookies_file
+    if impersonate:
+        opts_base["impersonate"] = impersonate
+    if js_runtime:
+        opts_base["js_runtime"] = js_runtime
     # Increase delays to avoid rate limiting
     opts_base.update({
         "sleep_interval": 5,
@@ -363,8 +425,17 @@ def download_subtitle(url: str, lang: str, output_path: str, available_subtitles
                     print(f"Retrying subtitle download after {wait_time}s (attempt {attempt+1}/{max_retries})...")
                     time.sleep(wait_time)
                 
-                with yt_dlp.YoutubeDL(opts) as ydl:
-                    ydl.download([url])
+                try:
+                    with yt_dlp.YoutubeDL(opts) as ydl:
+                        ydl.download([url])
+                except Exception as e:
+                    error_msg = str(e)
+                    if impersonate and "Impersonate target" in error_msg:
+                        opts.pop("impersonate", None)
+                        with yt_dlp.YoutubeDL(opts) as ydl:
+                            ydl.download([url])
+                    else:
+                        raise
                 
                 # Find downloaded file - yt-dlp may add language suffix
                 patterns = [
@@ -426,7 +497,12 @@ def download_subtitle(url: str, lang: str, output_path: str, available_subtitles
 # ======================================================
 # PLAYLIST EXPANSION (RATE-LIMIT SAFE)
 # ======================================================
-def expand_playlist(url: str) -> List[str]:
+def expand_playlist(
+    url: str,
+    cookies_file: str = None,
+    impersonate: str = None,
+    js_runtime: str = None,
+) -> List[str]:
     """Extract individual video URLs from a playlist.
     
     Args:
@@ -441,6 +517,12 @@ def expand_playlist(url: str) -> List[str]:
         "skip_download": True,
         "quiet": True,
     })
+    if cookies_file:
+        opts["cookiefile"] = cookies_file
+    if impersonate:
+        opts["impersonate"] = impersonate
+    if js_runtime:
+        opts["js_runtime"] = js_runtime
 
     try:
         with yt_dlp.YoutubeDL(opts) as ydl:
